@@ -30,7 +30,7 @@ export const createDocumentFragment = () => doc.createDocumentFragment()
 /**
  * @type {$.Schema<DocumentFragment>}
  */
-export const $fragment = $.$custom(el => el.nodeType === DOCUMENT_FRAGMENT_NODE)
+export const $fragment = /* @__PURE__ */$.$custom(el => el.nodeType === DOCUMENT_FRAGMENT_NODE)
 
 /**
  * @param {string} text
@@ -149,7 +149,7 @@ export const element = (name, attrs = [], children = []) =>
 /**
  * @type {$.Schema<Element>}
  */
-export const $element = $.$custom(el => el.nodeType === ELEMENT_NODE)
+export const $element = /* @__PURE__ */$.$custom(el => el.nodeType === ELEMENT_NODE)
 
 /**
  * @param {number} width
@@ -171,7 +171,7 @@ export const text = createTextNode
 /**
  * @type {$.Schema<Text>}
  */
-export const $text = $.$custom(el => el.nodeType === TEXT_NODE)
+export const $text = /* @__PURE__ */$.$custom(el => el.nodeType === TEXT_NODE)
 
 /**
  * @param {pair.Pair<string,string>} pair
@@ -262,7 +262,7 @@ export const DOCUMENT_FRAGMENT_NODE = doc.DOCUMENT_FRAGMENT_NODE
 /**
  * @type {$.Schema<Node>}
  */
-export const $node = $.$custom(el => el.nodeType === DOCUMENT_NODE)
+export const $node = /* @__PURE__ */$.$custom(el => el.nodeType === DOCUMENT_NODE)
 
 /**
  * @param {any} node
