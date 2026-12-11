@@ -291,33 +291,150 @@ export const testAnyEncodeUnknowns = _tc => {
 }
 
 /**
- * writeAny must reject cyclic data (which would otherwise loop forever) while still
- * accepting legitimately deep, acyclic data past the recursion-guard's threshold.
+ * writeAny must reject cyclic data and data that is nested deeper than 10000 levels (e.g. getters that create fresh
+ * objects), instead of looping until the process runs out of memory.
  *
  * @param {t.TestCase} _tc
  */
 export const testAnyEncodeRecursive = _tc => {
-  // cyclic structures must throw instead of looping forever
+  /**
+   * @param {any} data
+   * @return {string|null} The error message, if writeAny throws
+   */
+  const writeAnyError = data => {
+    try {
+      encoding.writeAny(encoding.createEncoder(), data)
+      return null
+    } catch (e) {
+      return /** @type {Error} */ (e).message
+    }
+  }
+  const tooDeep = 'json is nested deeper than 10000 levels'
   const arrCycle = /** @type {any} */ ([])
   arrCycle.push(arrCycle)
-  t.fails(() => encoding.writeAny(encoding.createEncoder(), arrCycle))
+  t.assert(writeAnyError(arrCycle) === 'cyclic json')
   const objCycle = /** @type {any} */ ({})
   objCycle.self = objCycle
-  t.fails(() => encoding.writeAny(encoding.createEncoder(), objCycle))
+  t.assert(writeAnyError(objCycle) === 'cyclic json')
   const a = /** @type {any} */ ([])
   const b = /** @type {any} */ ([])
   a.push(b)
   b.push(a)
-  t.fails(() => encoding.writeAny(encoding.createEncoder(), a))
-  // deep but acyclic data past the guard's threshold must NOT be falsely rejected
-  let deep = /** @type {any} */ (0)
-  for (let i = 0; i < 120000; i++) deep = [deep]
-  const encoder = encoding.createEncoder()
-  encoding.writeAny(encoder, deep)
-  let decoded = decoding.readAny(decoding.createDecoder(encoder.toUint8Array()))
+  t.assert(writeAnyError(a) === 'cyclic json')
+  // a cycle with an acyclic branch: the depth limit is reached inside the branch, the cycle is further up the path
+  let chain = /** @type {any} */ ([])
+  for (let i = 0; i < 100; i++) chain = [chain]
+  const withChain = /** @type {any} */ ({ a: chain })
+  withChain.b = withChain
+  t.assert(writeAnyError(withChain) === 'cyclic json')
+  // acyclic, but endlessly deep: every access of `next` creates a fresh object
+  const mk = () => ({ get next () { return mk() } })
+  t.assert(writeAnyError(mk()) === tooDeep)
+  /**
+   * @param {number} n
+   */
+  const nest = n => {
+    let d = /** @type {any} */ (0)
+    for (let i = 0; i < n; i++) d = [d]
+    return d
+  }
+  t.assert(writeAnyError(nest(10001)) === tooDeep)
+  const buf = encoding.encode(encoder => encoding.writeAny(encoder, nest(10000)))
+  let decoded = decoding.readAny(decoding.createDecoder(buf))
   let depth = 0
   while (Array.isArray(decoded)) { depth++; decoded = decoded[0] }
-  t.assert(depth === 120000 && decoded === 0)
+  t.assert(depth === 10000 && decoded === 0)
+}
+
+/**
+ * readAny accepts exactly the nesting depth that writeAny produces: 10000 levels, empty containers don't count.
+ *
+ * @param {t.TestCase} _tc
+ */
+export const testAnyDecodeDepth = _tc => {
+  /**
+   * @param {Array<number>} level bytes that open one level of nesting
+   * @param {number} levels
+   * @param {Array<number>} inner bytes of the innermost value
+   * @return {string|null} The error message, if readAny throws
+   */
+  const readAnyError = (level, levels, inner) => {
+    /**
+     * @type {Array<number>}
+     */
+    const bytes = []
+    for (let i = 0; i < levels; i++) bytes.push(...level)
+    try {
+      decoding.readAny(decoding.createDecoder(new Uint8Array([...bytes, ...inner])))
+      return null
+    } catch (e) {
+      return /** @type {Error} */ (e).message
+    }
+  }
+  const tooDeep = 'json is nested deeper than 10000 levels'
+  const arr = [117, 1] // [ ... ]
+  const obj = [118, 1, 1, 97] // { a: ... }
+  t.assert(readAnyError(arr, 10000, [125, 0]) === null)
+  t.assert(readAnyError(arr, 10001, [125, 0]) === tooDeep)
+  t.assert(readAnyError(obj, 10000, [125, 0]) === null)
+  t.assert(readAnyError(obj, 10001, [125, 0]) === tooDeep)
+  // an empty container doesn't open a level - neither here nor in writeAny
+  t.assert(readAnyError(arr, 10000, [117, 0]) === null)
+  let deepest = /** @type {any} */ ([])
+  for (let i = 0; i < 10000; i++) deepest = [deepest]
+  let decoded = decoding.readAny(decoding.createDecoder(encoding.encode(encoder => encoding.writeAny(encoder, deepest))))
+  let depth = 0
+  while (decoded.length > 0) { depth++; decoded = decoded[0] }
+  t.assert(depth === 10000)
+}
+
+/**
+ * Decoders process untrusted input: reading past the end must throw instead of returning garbage (undefined / 0 /
+ * NaN), decoding truncated data silently, or looping forever.
+ *
+ * @param {t.TestCase} _tc
+ */
+export const testDecoderReadPastEnd = _tc => {
+  /**
+   * @param {Array<number>} bytes
+   */
+  const dec = bytes => decoding.createDecoder(new Uint8Array(bytes))
+  const decoder = dec([1])
+  t.assert(decoding.readUint8(decoder) === 1 && decoder.isEmpty)
+  t.fails(() => decoding.readUint8(decoder))
+  t.fails(() => decoding.readVarInt(dec([])))
+  t.fails(() => decoding.readVarUint(dec([128])))
+  t.fails(() => decoding.readUint16(dec([1])))
+  t.fails(() => decoding.readUint32(dec([1, 2, 3])))
+  t.fails(() => decoding.readVarString(dec([3, 97])))
+  // truncated any-encoded {a: <int>}: the int is missing
+  t.fails(() => decoding.readAny(dec([118, 1, 1, 97, 125])))
+  // terminated string without terminator
+  t.fails(() => decoding.readTerminatedString(dec([65])))
+  // rle: the value reader runs past the end
+  t.fails(() => decoding.createRleDecoder(new Uint8Array([]), decoding.readUint8).readValue())
+  t.fails(() => decoding.createRleDecoder(new Uint8Array([5]), decoding.readUint16).readValue())
+  t.fails(() => decoding.createRleIntDiffDecoder(new Uint8Array([]), 0).readInt())
+  // reading more values than were written
+  const uintOpt = encoding.createUintOptRleEncoder()
+  uintOpt.writeUint(7)
+  const uintOptDecoder = decoding.createUintOptRleDecoder(uintOpt.toUint8Array())
+  t.assert(uintOptDecoder.readUint() === 7)
+  t.fails(() => uintOptDecoder.readUint())
+}
+
+/**
+ * @param {t.TestCase} _tc
+ */
+export const testDataView = _tc => {
+  const buf = encoding.encode(encoder => {
+    encoding.writeVarUint(encoder, 7)
+    encoding.writeOnDataView(encoder, 4, dview => dview.setFloat32(0, 1.5))
+  })
+  const decoder = decoding.createDecoder(buf)
+  t.assert(decoding.readVarUint(decoder) === 7)
+  t.assert(decoding.readFromDataView(decoder, 4, (dview, len) => len === 4 && dview.byteLength === 4 ? dview.getFloat32(0) : -1) === 1.5)
+  t.assert(decoder.isEmpty)
 }
 
 /**
@@ -456,7 +573,7 @@ export const testSetMethods = _tc => {
   t.assert(decoding.readUint8(decoder) === 8)
   t.assert(decoding.readUint16(decoder) === 16)
   t.assert(decoding.readUint32(decoder) === 32)
-  decoding.readUint32(decoder)
+  t.assert(decoder.isEmpty)
 }
 
 const defLen = 1000
@@ -629,14 +746,14 @@ export const testOverflowStringDecoding = tc => {
  */
 export const testRleEncoder = _tc => {
   const N = 100
-  const encoder = new encoding.RleEncoder(encoding.writeVarUint)
+  const encoder = encoding.createRleEncoder(encoding.writeVarUint)
   for (let i = 0; i < N; i++) {
     encoder.writeValue(i)
     for (let j = 0; j < i; j++) { // write additional i times
       encoder.writeValue(i)
     }
   }
-  const decoder = new decoding.RleDecoder(encoder.toUint8Array(), decoding.readVarUint)
+  const decoder = decoding.createRleDecoder(encoder.toUint8Array(), decoding.readVarUint)
   for (let i = 0; i < N; i++) {
     t.assert(i === decoder.readValue())
     for (let j = 0; j < i; j++) { // read additional i times
@@ -650,14 +767,14 @@ export const testRleEncoder = _tc => {
  */
 export const testRleIntDiffEncoder = _tc => {
   const N = 100
-  const encoder = new encoding.RleIntDiffEncoder(0)
+  const encoder = encoding.createRleIntDiffEncoder(0)
   for (let i = -N; i < N; i++) {
     encoder.writeInt(i)
     for (let j = 0; j < i; j++) { // write additional i times
       encoder.writeInt(i)
     }
   }
-  const decoder = new decoding.RleIntDiffDecoder(encoder.toUint8Array(), 0)
+  const decoder = decoding.createRleIntDiffDecoder(encoder.toUint8Array(), 0)
   for (let i = -N; i < N; i++) {
     t.assert(i === decoder.readInt())
     for (let j = 0; j < i; j++) { // read additional i times
@@ -671,14 +788,14 @@ export const testRleIntDiffEncoder = _tc => {
  */
 export const testUintOptRleEncoder = _tc => {
   const N = 100
-  const encoder = new encoding.UintOptRleEncoder()
+  const encoder = encoding.createUintOptRleEncoder()
   for (let i = 0; i < N; i++) {
     encoder.writeUint(i)
     for (let j = 0; j < i; j++) { // write additional i times
       encoder.writeUint(i)
     }
   }
-  const decoder = new decoding.UintOptRleDecoder(encoder.toUint8Array())
+  const decoder = decoding.createUintOptRleDecoder(encoder.toUint8Array())
   for (let i = 0; i < N; i++) {
     t.assert(i === decoder.readUint())
     for (let j = 0; j < i; j++) { // read additional i times
@@ -692,14 +809,14 @@ export const testUintOptRleEncoder = _tc => {
  */
 export const testIncUintOptRleEncoder = _tc => {
   const N = 100
-  const encoder = new encoding.IncUintOptRleEncoder()
+  const encoder = encoding.createIncUintOptRleEncoder()
   for (let i = 0; i < N; i++) {
     encoder.writeUint(i)
     for (let j = 0; j < i; j++) { // write additional i times
       encoder.writeUint(i)
     }
   }
-  const decoder = new decoding.IncUintOptRleDecoder(encoder.toUint8Array())
+  const decoder = decoding.createIncUintOptRleDecoder(encoder.toUint8Array())
   for (let i = 0; i < N; i++) {
     t.assert(i === decoder.readUint())
     for (let j = 0; j < i; j++) { // read additional i times
@@ -713,14 +830,14 @@ export const testIncUintOptRleEncoder = _tc => {
  */
 export const testIntDiffRleEncoder = _tc => {
   const N = 100
-  const encoder = new encoding.IntDiffOptRleEncoder()
+  const encoder = encoding.createIntDiffOptRleEncoder()
   for (let i = -N; i < N; i++) {
     encoder.writeInt(i)
     for (let j = 0; j < i; j++) { // write additional i times
       encoder.writeInt(i)
     }
   }
-  const decoder = new decoding.IntDiffOptRleDecoder(encoder.toUint8Array())
+  const decoder = decoding.createIntDiffOptRleDecoder(encoder.toUint8Array())
   for (let i = -N; i < N; i++) {
     t.assert(i === decoder.readInt())
     for (let j = 0; j < i; j++) { // read additional i times
@@ -747,10 +864,10 @@ export const testIntEncoders = tc => {
     }
   }
   const intEncoders = [
-    { encoder: new encoding.IntDiffOptRleEncoder(), read: /** @param {{ toUint8Array: ()=>Uint8Array<ArrayBuffer> }} encoder */ encoder => new decoding.IntDiffOptRleDecoder(encoder.toUint8Array()) },
-    { encoder: new encoding.IntDiffEncoder(0), read: /** @param {{ toUint8Array: ()=>Uint8Array<ArrayBuffer> }} encoder */ encoder => new decoding.IntDiffDecoder(encoder.toUint8Array(), 0) },
-    { encoder: new encoding.IntDiffEncoder(42), read: /** @param {{ toUint8Array: ()=>Uint8Array<ArrayBuffer> }} encoder */ encoder => new decoding.IntDiffDecoder(encoder.toUint8Array(), 42) },
-    { encoder: new encoding.RleIntDiffEncoder(0), read: /** @param {{ toUint8Array: ()=>Uint8Array<ArrayBuffer> }} encoder */ encoder => new decoding.RleIntDiffDecoder(encoder.toUint8Array(), 0) }
+    { encoder: encoding.createIntDiffOptRleEncoder(), read: /** @param {{ toUint8Array: ()=>Uint8Array<ArrayBuffer> }} encoder */ encoder => decoding.createIntDiffOptRleDecoder(encoder.toUint8Array()) },
+    { encoder: encoding.createIntDiffEncoder(0), read: /** @param {{ toUint8Array: ()=>Uint8Array<ArrayBuffer> }} encoder */ encoder => decoding.createIntDiffDecoder(encoder.toUint8Array(), 0) },
+    { encoder: encoding.createIntDiffEncoder(42), read: /** @param {{ toUint8Array: ()=>Uint8Array<ArrayBuffer> }} encoder */ encoder => decoding.createIntDiffDecoder(encoder.toUint8Array(), 42) },
+    { encoder: encoding.createRleIntDiffEncoder(0), read: /** @param {{ toUint8Array: ()=>Uint8Array<ArrayBuffer> }} encoder */ encoder => decoding.createRleIntDiffDecoder(encoder.toUint8Array(), 0) }
   ]
   intEncoders.forEach(({ encoder, read }) => {
     vals.forEach(v => encoder.writeInt(v))
@@ -771,11 +888,11 @@ export const testIntEncoders = tc => {
  */
 export const testIntDiffEncoder = _tc => {
   const N = 100
-  const encoder = new encoding.IntDiffEncoder(0)
+  const encoder = encoding.createIntDiffEncoder(0)
   for (let i = -N; i < N; i++) {
     encoder.writeInt(i)
   }
-  const decoder = new decoding.IntDiffDecoder(encoder.toUint8Array(), 0)
+  const decoder = decoding.createIntDiffDecoder(encoder.toUint8Array(), 0)
   for (let i = -N; i < N; i++) {
     t.assert(i === decoder.readInt())
   }
@@ -799,11 +916,11 @@ export const testStringDecoder = tc => {
       words.push(prng.word(gen, 3000, 8000))
     }
   }
-  const encoder = new encoding.StringEncoder()
+  const encoder = encoding.createStringEncoder()
   for (let i = 0; i < words.length; i++) {
     encoder.writeString(words[i])
   }
-  const decoder = new decoding.StringDecoder(encoder.toUint8Array())
+  const decoder = decoding.createStringDecoder(encoder.toUint8Array())
   for (let i = 0; i < words.length; i++) {
     t.assert(decoder.readString() === words[i])
   }

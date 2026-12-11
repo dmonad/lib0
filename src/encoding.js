@@ -12,7 +12,7 @@
  * const encoder = encoding.createEncoder()
  * encoding.writeVarUint(encoder, 256)
  * encoding.writeVarString(encoder, 'Hello world!')
- * const buf = encoding.toUint8Array(encoder)
+ * const buf = encoder.toUint8Array()
  * ```
  *
  * ```js
@@ -20,7 +20,7 @@
  * const decoder = decoding.createDecoder(buf)
  * decoding.readVarUint(decoder) // => 256
  * decoding.readVarString(decoder) // => 'Hello world!'
- * decoding.hasContent(decoder) // => false - all data is read
+ * decoder.isEmpty // => true - all data is read
  * ```
  *
  * @module encoding
@@ -45,7 +45,7 @@ import * as array from './array.js'
  */
 
 /**
- * An encoder that additionally supports overwriting already-written positions.
+ * An encoder that keeps the written data and can return it as a Uint8Array.
  *
  * @typedef {AbstractEncoder & { toUint8Array: ()=>Uint8Array<ArrayBuffer> }} AbstractBufferedEncoder
  */
@@ -85,7 +85,6 @@ export class Encoder {
   /**
    * Write one byte to the encoder.
    *
-   * @function
    * @param {number} byte The byte that is to be encoded.
    */
   write (byte) {
@@ -105,7 +104,7 @@ export class Encoder {
    * @param {(buf:ArrayBuffer,start:number,len:number)=>void} writer
    */
   writeInto (len, writer) {
-    // Verify that it is possible to write `len` bytes wtihout checking. If
+    // Verify that it is possible to write `len` bytes without checking. If
     // necessary, a new Buffer with the required length is attached.
     const bufferLen = this.cbuf.length
     if (bufferLen - this.cpos < len) {
@@ -164,17 +163,32 @@ export class Encoder {
 /**
  * @return {Encoder}
  */
+/* @__NO_SIDE_EFFECTS__ */
 export const createEncoder = () => new Encoder()
 
 /**
- * @template {AbstractBufferedEncoder} [Enc=Encoder]
+ * Write with `f` into a fresh encoder and return the written data.
+ *
+ * @overload
+ * @param {(encoder:Encoder)=>void} f
+ * @return {Uint8Array<ArrayBuffer>}
+ */
+/**
+ * Write with `f` into the encoder created by `create` and return the written data.
+ *
+ * @template {AbstractBufferedEncoder} Enc
+ * @overload
  * @param {(encoder:Enc)=>void} f
- * @param {()=>Enc} [create]
+ * @param {()=>Enc} create
+ * @return {Uint8Array<ArrayBuffer>}
+ */
+/**
+ * @param {(encoder:AbstractBufferedEncoder)=>void} f
+ * @param {()=>AbstractBufferedEncoder} [create]
  * @return {Uint8Array<ArrayBuffer>}
  */
 export const encode = (f, create) => {
-  // reason: with `create` omitted, Enc defaults to Encoder, so createEncoder()'s Encoder is exactly Enc
-  const encoder = /** @type {Enc} */ ((create ?? createEncoder)())
+  const encoder = (create ?? createEncoder)()
   f(encoder)
   return encoder.toUint8Array()
 }
@@ -459,28 +473,55 @@ export const writeOnDataView = (encoder, len, writer) =>
   })
 
 /**
- * @param {AbstractEncoder} encoder
- * @param {number} num
+ * Fixed-size numbers are serialized into this scratch buffer and copied byte by byte. Faster than `writeOnDataView`,
+ * which allocates a closure and a DataView per call.
  */
-export const writeFloat32 = (encoder, num) => writeOnDataView(encoder, 4, dview => dview.setFloat32(0, num, false))
+const _scratch = /* @__PURE__ */ new DataView(new ArrayBuffer(8))
+const _scratchU8 = /* @__PURE__ */ new Uint8Array(_scratch.buffer)
+
+/**
+ * @param {AbstractEncoder} encoder
+ * @param {number} len
+ */
+const _writeScratch = (encoder, len) => {
+  for (let i = 0; i < len; i++) encoder.write(_scratchU8[i])
+}
 
 /**
  * @param {AbstractEncoder} encoder
  * @param {number} num
  */
-export const writeFloat64 = (encoder, num) => writeOnDataView(encoder, 8, dview => dview.setFloat64(0, num, false))
+export const writeFloat32 = (encoder, num) => {
+  _scratch.setFloat32(0, num, false)
+  _writeScratch(encoder, 4)
+}
+
+/**
+ * @param {AbstractEncoder} encoder
+ * @param {number} num
+ */
+export const writeFloat64 = (encoder, num) => {
+  _scratch.setFloat64(0, num, false)
+  _writeScratch(encoder, 8)
+}
 
 /**
  * @param {AbstractEncoder} encoder
  * @param {bigint} num
  */
-export const writeBigInt64 = (encoder, num) => writeOnDataView(encoder, 8, dview => dview.setBigInt64(0, num, false))
+export const writeBigInt64 = (encoder, num) => {
+  _scratch.setBigInt64(0, num, false)
+  _writeScratch(encoder, 8)
+}
 
 /**
  * @param {AbstractEncoder} encoder
  * @param {bigint} num
  */
-export const writeBigUint64 = (encoder, num) => writeOnDataView(encoder, 8, dview => dview.setBigUint64(0, num, false))
+export const writeBigUint64 = (encoder, num) => {
+  _scratch.setBigUint64(0, num, false)
+  _writeScratch(encoder, 8)
+}
 
 const floatTestBed = new DataView(new ArrayBuffer(4))
 /**
@@ -536,22 +577,20 @@ const isFloat32 = num => {
  * [31-127] the end of the data range is used for data encoding by
  *          lib0/encoding.js
  *
+ * Throws on cyclic data and on data that is nested deeper than 10000 levels.
+ *
  * @param {AbstractEncoder} encoder
  * @param {AnyEncodable} val
  */
 export const writeAny = (encoder, val) => {
-  let stack = /** @type {Array<{ v: any, keys: string[] | null, len: number }>|null} */ (null)
-  let stackHead = /** @type {{ v: any, keys: string[] | null, len: number }|null} */ (null)
-  let i = 0
+  /**
+   * Innermost container that is being written. Frames link to their parent frame, the chain is the path from the root.
+   *
+   * @type {WriteAnyFrame|null}
+   */
+  let head = null
+  let depth = 0
   while (true) {
-    // Detect cyclic data structures
-    // Every 100k iterations: check if we find stackHead.v already on the stack
-    if (++i % 100000 === 0 && stack && stack.length > 5000) {
-      for (let si = stack.length - 2; si >= 0; si--) {
-        // Throw exception when encoding a cyclic / recursive data structure.
-        if (stack[si].v === /** @type {any} */ (stackHead).v) throw new Error('cyclic json')
-      }
-    }
     let len = 0
     let keys = null
     switch (typeof val) {
@@ -609,33 +648,64 @@ export const writeAny = (encoder, val) => {
         // TYPE 127: undefined
         encoder.write(127)
     }
-    // write new stackHead, if writing nested data
+    // descend into nested data
     if (len > 0) {
-      if (stack == null) stack = []
-      stack.push(stackHead = { v: val, keys, len })
-    }
-    // pop all empty stackHeads
-    while (stackHead?.len === 0) {
-      // @ts-ignore
-      stack.pop()
-      // @ts-ignore
-      stackHead = stack.length > 0 ? stack[stack.length - 1] : null
-    }
-    // pop some state from the stackHead
-    if (stackHead != null) {
-      if (stackHead.keys === null) {
-        val = stackHead.v[stackHead.v.length - stackHead.len--]
-      } else {
-        const key = stackHead.keys[stackHead.keys.length - stackHead.len--]
-        val = stackHead.v[key]
-        writeVarString(encoder, key)
+      if (depth === maxAnyDepth) {
+        // every cycle ends up here, because each lap around a cycle adds a level
+        throw new Error(isCyclicPath(head, val) ? 'cyclic json' : `json is nested deeper than ${maxAnyDepth} levels`)
       }
-    } else {
+      // reason: len > 0 only for arrays and objects, which the switch can't narrow `val` to outside of its cases
+      head = { v: /** @type {Object<string,any>} */ (val), keys, len, parent: head }
+      depth++
+    }
+    // ascend from all containers that have been written completely
+    while (head !== null && head.len === 0) {
+      head = head.parent
+      depth--
+    }
+    if (head === null) {
       // no new data to write
       break
     }
+    // continue with the next child of head
+    if (head.keys === null) {
+      val = head.v[head.v.length - head.len--]
+    } else {
+      const key = head.keys[head.keys.length - head.len--]
+      val = head.v[key]
+      writeVarString(encoder, key)
+    }
   }
 }
+
+/**
+ * Maximum nesting depth of `writeAny` data: a recursion limit that most browsers support. Recursive consumers of the
+ * data (and older, recursive versions of `readAny`) can handle everything `writeAny` produces. `decoding.readAny`
+ * enforces the same limit.
+ */
+const maxAnyDepth = 10000
+
+/**
+ * Whether the data is cyclic: a path from the root contains the same object twice iff the data is cyclic.
+ *
+ * @param {WriteAnyFrame|null} head
+ * @param {AnyEncodable} val Container that is about to be added to the path
+ * @return {boolean}
+ */
+const isCyclicPath = (head, val) => {
+  const onPath = new Set([val])
+  for (let f = head; f !== null; f = f.parent) {
+    if (onPath.has(f.v)) return true
+    onPath.add(f.v)
+  }
+  return false
+}
+
+/**
+ * `v` is the object or array being written. Its values are arbitrary (`AnyEncodable`).
+ *
+ * @typedef {{ v: Object<string,any>, keys: Array<string>|null, len: number, parent: WriteAnyFrame|null }} WriteAnyFrame
+ */
 
 /**
  * Now come a few stateful encoder that have their own classes.
@@ -652,12 +722,12 @@ export const writeAny = (encoder, val) => {
  *
  * @template T
  */
-export class RleEncoder extends Encoder {
+export class RleEncoder {
   /**
    * @param {(encoder: Encoder, value: T) => void} writer
    */
   constructor (writer) {
-    super()
+    this.encoder = new Encoder()
     /**
      * The writer
      */
@@ -679,27 +749,40 @@ export class RleEncoder extends Encoder {
     } else {
       if (this.count > 0) {
         // flush counter, unless this is the first value (count = 0)
-        writeVarUint(this, this.count - 1) // since count is always > 0, we can decrement by one. non-standard encoding ftw
+        writeVarUint(this.encoder, this.count - 1) // since count is always > 0, we can decrement by one. non-standard encoding ftw
       }
       this.count = 1
       // write first value
-      this.w(this, v)
+      this.w(this.encoder, v)
       this.s = v
     }
   }
+
+  toUint8Array () {
+    return this.encoder.toUint8Array()
+  }
 }
+
+/**
+ * @function
+ * @template T
+ * @param {(encoder: Encoder, value: T) => void} writer
+ * @return {RleEncoder<T>}
+ */
+/* @__NO_SIDE_EFFECTS__ */
+export const createRleEncoder = writer => new RleEncoder(writer)
 
 /**
  * Basic diff decoder using variable length encoding.
  *
  * Encodes the values [3, 1100, 1101, 1050, 0] to [3, 1097, 1, -51, -1050] using writeVarInt.
  */
-export class IntDiffEncoder extends Encoder {
+export class IntDiffEncoder {
   /**
    * @param {number} start
    */
   constructor (start) {
-    super()
+    this.encoder = new Encoder()
     /**
      * Current state
      * @type {number}
@@ -711,10 +794,22 @@ export class IntDiffEncoder extends Encoder {
    * @param {number} v
    */
   writeInt (v) {
-    writeVarInt(this, v - this.s)
+    writeVarInt(this.encoder, v - this.s)
     this.s = v
   }
+
+  toUint8Array () {
+    return this.encoder.toUint8Array()
+  }
 }
+
+/**
+ * @function
+ * @param {number} start
+ * @return {IntDiffEncoder}
+ */
+/* @__NO_SIDE_EFFECTS__ */
+export const createIntDiffEncoder = start => new IntDiffEncoder(start)
 
 /**
  * A combination of IntDiffEncoder and RleEncoder.
@@ -723,12 +818,12 @@ export class IntDiffEncoder extends Encoder {
  *
  * Encodes the values [1,1,1,2,3,4,5,6] as [1,1,0,2,1,5] (RLE([1,0,0,1,1,1,1,1]) ⇒ RleIntDiff[1,1,0,2,1,5])
  */
-export class RleIntDiffEncoder extends Encoder {
+export class RleIntDiffEncoder {
   /**
    * @param {number} start
    */
   constructor (start) {
-    super()
+    this.encoder = new Encoder()
     /**
      * Current state
      * @type {number}
@@ -746,15 +841,27 @@ export class RleIntDiffEncoder extends Encoder {
     } else {
       if (this.count > 0) {
         // flush counter, unless this is the first value (count = 0)
-        writeVarUint(this, this.count - 1) // since count is always > 0, we can decrement by one. non-standard encoding ftw
+        writeVarUint(this.encoder, this.count - 1) // since count is always > 0, we can decrement by one. non-standard encoding ftw
       }
       this.count = 1
       // write first value
-      writeVarInt(this, v - this.s)
+      writeVarInt(this.encoder, v - this.s)
       this.s = v
     }
   }
+
+  toUint8Array () {
+    return this.encoder.toUint8Array()
+  }
 }
+
+/**
+ * @function
+ * @param {number} start
+ * @return {RleIntDiffEncoder}
+ */
+/* @__NO_SIDE_EFFECTS__ */
+export const createRleIntDiffEncoder = start => new RleIntDiffEncoder(start)
 
 /**
  * @param {UintOptRleEncoder} encoder
@@ -814,6 +921,13 @@ export class UintOptRleEncoder {
 }
 
 /**
+ * @function
+ * @return {UintOptRleEncoder}
+ */
+/* @__NO_SIDE_EFFECTS__ */
+export const createUintOptRleEncoder = () => new UintOptRleEncoder()
+
+/**
  * Increasing Uint Optimized RLE Encoder
  *
  * The RLE encoder counts the number of same occurences of the same value.
@@ -854,6 +968,13 @@ export class IncUintOptRleEncoder {
     return this.encoder.toUint8Array()
   }
 }
+
+/**
+ * @function
+ * @return {IncUintOptRleEncoder}
+ */
+/* @__NO_SIDE_EFFECTS__ */
+export const createIncUintOptRleEncoder = () => new IncUintOptRleEncoder()
 
 /**
  * @param {IntDiffOptRleEncoder} encoder
@@ -928,6 +1049,13 @@ export class IntDiffOptRleEncoder {
 }
 
 /**
+ * @function
+ * @return {IntDiffOptRleEncoder}
+ */
+/* @__NO_SIDE_EFFECTS__ */
+export const createIntDiffOptRleEncoder = () => new IntDiffOptRleEncoder()
+
+/**
  * Optimized String Encoder - optimized for encoding many small strings.
  *
  * Encoding/Decoding many small strings in a simple Encoder is not very efficient. This encoder
@@ -965,3 +1093,10 @@ export class StringEncoder {
     return encoder.toUint8Array()
   }
 }
+
+/**
+ * @function
+ * @return {StringEncoder}
+ */
+/* @__NO_SIDE_EFFECTS__ */
+export const createStringEncoder = () => new StringEncoder()

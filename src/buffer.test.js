@@ -69,6 +69,13 @@ export const testDecodingViewBounds = _tc => {
   t.compare(decoding.readUint8Array(decoder, 2), new Uint8Array([2, 3]))
   t.assert(decoding.readUint8Array(decoder, 0).length === 0)
   t.fails(() => decoding.readUint8Array(decoder, 1))
+  // undefined / NaN fail every comparison and must not pass the bounds check (`new Uint8Array(buf, start, undefined)`
+  // would view the rest of the backing buffer)
+  const invalid = decoding.createDecoder(new Uint8Array(backing.buffer, 1, 3))
+  t.fails(() => decoding.readUint8Array(invalid, /** @type {any} */ (undefined)))
+  t.fails(() => decoding.readUint8Array(invalid, NaN))
+  // ..and must not move the position
+  t.compare(decoding.readUint8Array(invalid, 3), new Uint8Array([1, 2, 3]))
 }
 
 /**

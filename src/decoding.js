@@ -12,7 +12,7 @@
  * const encoder = encoding.createEncoder()
  * encoding.writeVarUint(encoder, 256)
  * encoding.writeVarString(encoder, 'Hello world!')
- * const buf = encoding.toUint8Array(encoder)
+ * const buf = encoder.toUint8Array()
  * ```
  *
  * ```js
@@ -20,7 +20,7 @@
  * const decoder = decoding.createDecoder(buf)
  * decoding.readVarUint(decoder) // => 256
  * decoding.readVarString(decoder) // => 'Hello world!'
- * decoding.hasContent(decoder) // => false - all data is read
+ * decoder.isEmpty // => true - all data is read
  * ```
  *
  * Security: Decoders process untrusted input, and `decoder.arr` may be a view on a larger (possibly pooled) ArrayBuffer.
@@ -39,10 +39,17 @@ import * as encoding from './encoding.js'
 
 const errorUnexpectedEndOfArray = error.create('Unexpected end of array')
 const errorIntegerOutOfRange = error.create('Integer out of Range')
+/**
+ * Same limit as `encoding.writeAny`, which can't write deeper data.
+ */
+const maxAnyDepth = 10000
+const errorNestedTooDeep = error.create(`json is nested deeper than ${maxAnyDepth} levels`)
 
 /**
- * Security: `readFrom` must throw if fewer than `len` bytes are left, so `h` never sees memory outside of the
- * decoder's data.
+ * Decoders process untrusted input. Implementations must throw instead of reading past the end of their data:
+ * - `read` must throw if no byte is left.
+ * - Security: `readFrom` must throw if fewer than `len` bytes are left, so `h` never sees memory outside of the
+ *   decoder's data.
  *
  * @typedef {object} AbstractDecoder
  * @property {boolean} isEmpty
@@ -74,15 +81,22 @@ export class Decoder {
   }
 
   get isEmpty () {
-    return this.pos === this.arr.length
+    return this.pos >= this.arr.length
   }
 
   /**
-   * Read a single byte
+   * Read a single byte. Throws if no byte is left.
+   *
    * @return {number}
    */
   read () {
-    return this.arr[this.pos++]
+    // Out-of-bounds reads (also NaN or negative positions) yield undefined. Checking the result is faster than an
+    // explicit bounds check, because V8 bounds-checks the typed array access anyway.
+    const b = this.arr[this.pos++]
+    if (b === undefined) {
+      throw errorUnexpectedEndOfArray
+    }
+    return b
   }
 
   /**
@@ -97,7 +111,8 @@ export class Decoder {
    * @return {T}
    */
   readFrom (len, h) {
-    if (this.pos < 0 || len < 0 || this.pos + len > this.arr.length) {
+    // positive form: NaN / undefined fail every comparison and must not pass the check
+    if (!(this.pos >= 0 && len >= 0 && this.pos + len <= this.arr.length)) {
       throw errorUnexpectedEndOfArray
     }
     const res = h(this.arr.buffer, this.pos + this.arr.byteOffset, len)
@@ -124,6 +139,7 @@ export class Decoder {
  * @param {Uint8Array<ArrayBuffer>} uint8Array
  * @return {Decoder}
  */
+/* @__NO_SIDE_EFFECTS__ */
 export const createDecoder = uint8Array => new Decoder(uint8Array)
 
 /**
@@ -136,11 +152,16 @@ export const createDecoder = uint8Array => new Decoder(uint8Array)
  * @param {number} len The length of bytes to read
  * @return {Uint8Array<ArrayBuffer>}
  */
-export const readUint8Array = (decoder, len) => {
-  let view = new Uint8Array(0)
-  decoder.readFrom(len, (buf, start, len) => { view = new Uint8Array(buf, start, len) })
-  return view
-}
+export const readUint8Array = (decoder, len) => decoder.readFrom(len, createUint8ArrayView)
+
+/**
+ * Module-level handler: passing a fresh closure to `readFrom` would allocate on every call.
+ *
+ * @param {ArrayBuffer} buf
+ * @param {number} start
+ * @param {number} len
+ */
+const createUint8ArrayView = (buf, start, len) => new Uint8Array(buf, start, len)
 
 /**
  * Read variable length Uint8Array.
@@ -158,7 +179,7 @@ export const readVarUint8Array = decoder => readUint8Array(decoder, readVarUint(
  * Read the rest of the content as an ArrayBuffer
  * @function
  * @param {Decoder} decoder
- * @return {Uint8Array}
+ * @return {Uint8Array<ArrayBuffer>}
  */
 export const readTailAsUint8Array = decoder => readUint8Array(decoder, decoder.arr.length - decoder.pos)
 
@@ -220,7 +241,8 @@ export const readUint32BigEndian = decoder =>
 export const readVarUint = decoder => {
   let num = 0
   let mult = 1
-  while (!decoder.isEmpty) {
+  // terminates: `decoder.read()` throws at the end of the data
+  while (true) {
     const r = decoder.read()
     // num = num | ((r & binary.BITS7) << len)
     num = num + (r & binary.BITS7) * mult // shift $r << (7*#iterations) and add it to num
@@ -234,7 +256,6 @@ export const readVarUint = decoder => {
     }
     /* c8 ignore stop */
   }
-  throw errorUnexpectedEndOfArray
 }
 
 /**
@@ -257,7 +278,8 @@ export const readVarInt = decoder => {
     // don't continue reading
     return sign * num
   }
-  while (!decoder.isEmpty) {
+  // terminates: `decoder.read()` throws at the end of the data
+  while (true) {
     r = decoder.read()
     // num = num | ((r & binary.BITS7) << len)
     num = num + (r & binary.BITS7) * mult
@@ -271,7 +293,6 @@ export const readVarInt = decoder => {
     }
     /* c8 ignore stop */
   }
-  throw errorUnexpectedEndOfArray
 }
 
 /**
@@ -379,22 +400,46 @@ export const readFromDataView = (decoder, len, reader) =>
 /**
  * @param {AbstractDecoder} decoder
  */
-export const readFloat32 = decoder => readFromDataView(decoder, 4, dv => dv.getFloat32(0, false))
+export const readFloat32 = decoder => decoder.readFrom(4, _getFloat32)
+
+/**
+ * @param {ArrayBuffer} buf
+ * @param {number} start
+ */
+const _getFloat32 = (buf, start) => new DataView(buf, start, 4).getFloat32(0, false)
 
 /**
  * @param {AbstractDecoder} decoder
  */
-export const readFloat64 = decoder => readFromDataView(decoder, 8, dv => dv.getFloat64(0, false))
+export const readFloat64 = decoder => decoder.readFrom(8, _getFloat64)
+
+/**
+ * @param {ArrayBuffer} buf
+ * @param {number} start
+ */
+const _getFloat64 = (buf, start) => new DataView(buf, start, 8).getFloat64(0, false)
 
 /**
  * @param {AbstractDecoder} decoder
  */
-export const readBigInt64 = decoder => readFromDataView(decoder, 8, dv => dv.getBigInt64(0, false))
+export const readBigInt64 = decoder => decoder.readFrom(8, _getBigInt64)
+
+/**
+ * @param {ArrayBuffer} buf
+ * @param {number} start
+ */
+const _getBigInt64 = (buf, start) => new DataView(buf, start, 8).getBigInt64(0, false)
 
 /**
  * @param {AbstractDecoder} decoder
  */
-export const readBigUint64 = decoder => readFromDataView(decoder, 8, dv => dv.getBigUint64(0, false))
+export const readBigUint64 = decoder => decoder.readFrom(8, _getBigUint64)
+
+/**
+ * @param {ArrayBuffer} buf
+ * @param {number} start
+ */
+const _getBigUint64 = (buf, start) => new DataView(buf, start, 8).getBigUint64(0, false)
 
 /**
  * Read "any-encoded" content.
@@ -402,22 +447,25 @@ export const readBigUint64 = decoder => readFromDataView(decoder, 8, dv => dv.ge
  * Note: this implementation is non-recursive and optimized for performance. Bytecode size should
  * not exceed 500, so readAny stays inlineable, which will make it work well with different
  * decoders.
+ *
+ * Throws on data that is nested deeper than 10000 levels (`encoding.writeAny` doesn't write deeper data).
+ *
  * @param {AbstractDecoder} decoder
  * @return {any}
  */
 export const readAny = decoder => {
-  /**
-   * @type {Array<{ v: any, len: number, isObj: boolean }>?}
-   */
-  let stack = null
   let root = null
-  let stackHead = /** @type {{ v:any, len: number, isObj: boolean }|null} */ (null)
+  /**
+   * Innermost container that still expects children. Frames link to their parent frame.
+   *
+   * @type {ReadAnyFrame|null}
+   */
+  let head = null
   do {
     let v
     let isObj = false
     let len = 0
-    const nextKey = stackHead?.isObj ? readVarString(decoder) : null
-    if (decoder.isEmpty) error.unexpectedCase()
+    const nextKey = head !== null && head.isObj ? readVarString(decoder) : null
     switch (decoder.read()) {
       // CASE 127: undefined
       case 127:
@@ -465,53 +513,65 @@ export const readAny = decoder => {
       // CASE 117: array<any>
       case 117: {
         len = readVarUint(decoder)
-        v = /** @type {any} */ ([])
+        v = /** @type {Array<any>} */ ([])
         break
       }
       // CASE 116: Uint8Array
       case 116:
         v = readVarUint8Array(decoder)
         break
-      // c8 ignore next
+      /* c8 ignore next */
       default: error.unexpectedCase()
     }
     if (root === null) {
       root = v
     }
-    if (stackHead) {
-      if (nextKey != null) {
-        stackHead.v[nextKey] = v
+    // nesting level of the container that v belongs to (read before head may be completed below)
+    /** @type {number} */
+    const parentDepth = head === null ? 0 : head.depth
+    if (head !== null) {
+      if (nextKey !== null) {
+        head.v[nextKey] = v
       } else {
-        stackHead.v.push(v)
+        head.v.push(v)
       }
-      if (--stackHead.len === 0) {
-        // @ts-ignore
-        stack.pop()
-        // @ts-ignore
-        stackHead = stack.length > 0 ? stack[stack.length - 1] : null
+      if (--head.len === 0) {
+        // head is complete
+        head = head.parent
       }
     }
-    // add new stack item if object or array was added
+    // descend into the object or array that was just read
     if (len > 0) {
-      if (stack == null) stack = []
-      stack.push(stackHead = { v, len, isObj })
+      // reason: len > 0 only for objects and arrays, which the switch can't narrow `v` to outside of its cases
+      const container = /** @type {Object<string,any>} */ (v)
+      if (parentDepth === maxAnyDepth) {
+        throw errorNestedTooDeep
+      }
+      head = { v: container, len, isObj, depth: parentDepth + 1, parent: head }
     }
-  } while (stack?.length)
+  } while (head !== null)
   return root
 }
+
+/**
+ * `v` is the object or array being filled. Its values are arbitrary decoded data. `depth` is its nesting level (the
+ * root is at level 1). A completed frame is removed right away, so the `parent` chain is shorter than `depth`.
+ *
+ * @typedef {{ v: Object<string,any>, len: number, isObj: boolean, depth: number, parent: ReadAnyFrame|null }} ReadAnyFrame
+ */
 
 /**
  * T must not be null.
  *
  * @template T
  */
-export class RleDecoder extends Decoder {
+export class RleDecoder {
   /**
    * @param {Uint8Array<ArrayBuffer>} uint8Array
    * @param {(decoder: Decoder) => T} reader
    */
   constructor (uint8Array, reader) {
-    super(uint8Array)
+    this.decoder = createDecoder(uint8Array)
     /**
      * The reader
      */
@@ -526,11 +586,11 @@ export class RleDecoder extends Decoder {
 
   readValue () {
     if (this.count === 0) {
-      this.s = this.reader(this)
-      if (this.isEmpty) {
+      this.s = this.reader(this.decoder)
+      if (this.decoder.isEmpty) {
         this.count = -1 // read the current value forever
       } else {
-        this.count = readVarUint(this) + 1 // see encoder implementation for the reason why this is incremented
+        this.count = readVarUint(this.decoder) + 1 // see encoder implementation for the reason why this is incremented
       }
     }
     this.count--
@@ -542,18 +602,19 @@ export class RleDecoder extends Decoder {
  * @function
  * @template T
  * @param {Uint8Array<ArrayBuffer>} uint8Array
- * @param {function(Decoder):T} reader
+ * @param {(decoder: Decoder) => T} reader
  * @return {RleDecoder<T>}
  */
+/* @__NO_SIDE_EFFECTS__ */
 export const createRleDecoder = (uint8Array, reader) => new RleDecoder(uint8Array, reader)
 
-export class IntDiffDecoder extends Decoder {
+export class IntDiffDecoder {
   /**
    * @param {Uint8Array<ArrayBuffer>} uint8Array
    * @param {number} start
    */
   constructor (uint8Array, start) {
-    super(uint8Array)
+    this.decoder = createDecoder(uint8Array)
     /**
      * Current state
      * @type {number}
@@ -565,7 +626,7 @@ export class IntDiffDecoder extends Decoder {
    * @return {number}
    */
   readInt () {
-    this.s += readVarInt(this)
+    this.s += readVarInt(this.decoder)
     return this.s
   }
 }
@@ -576,15 +637,16 @@ export class IntDiffDecoder extends Decoder {
  * @param {number} start
  * @return {IntDiffDecoder}
  */
+/* @__NO_SIDE_EFFECTS__ */
 export const createIntDiffDecoder = (uint8Array, start) => new IntDiffDecoder(uint8Array, start)
 
-export class RleIntDiffDecoder extends Decoder {
+export class RleIntDiffDecoder {
   /**
    * @param {Uint8Array<ArrayBuffer>} uint8Array
    * @param {number} start
    */
   constructor (uint8Array, start) {
-    super(uint8Array)
+    this.decoder = createDecoder(uint8Array)
     /**
      * Current state
      * @type {number}
@@ -598,11 +660,11 @@ export class RleIntDiffDecoder extends Decoder {
    */
   readInt () {
     if (this.count === 0) {
-      this.s += readVarInt(this)
-      if (this.isEmpty) {
+      this.s += readVarInt(this.decoder)
+      if (this.decoder.isEmpty) {
         this.count = -1 // read the current value forever
       } else {
-        this.count = readVarUint(this) + 1 // see encoder implementation for the reason why this is incremented
+        this.count = readVarUint(this.decoder) + 1 // see encoder implementation for the reason why this is incremented
       }
     }
     this.count--
@@ -616,14 +678,15 @@ export class RleIntDiffDecoder extends Decoder {
  * @param {number} start
  * @return {RleIntDiffDecoder}
  */
+/* @__NO_SIDE_EFFECTS__ */
 export const createRleIntDiffDecoder = (uint8Array, start) => new RleIntDiffDecoder(uint8Array, start)
 
-export class UintOptRleDecoder extends Decoder {
+export class UintOptRleDecoder {
   /**
    * @param {Uint8Array<ArrayBuffer>} uint8Array
    */
   constructor (uint8Array) {
-    super(uint8Array)
+    this.decoder = createDecoder(uint8Array)
     /**
      * @type {number}
      */
@@ -633,13 +696,13 @@ export class UintOptRleDecoder extends Decoder {
 
   readUint () {
     if (this.count === 0) {
-      this.s = readVarInt(this)
+      this.s = readVarInt(this.decoder)
       // if the sign is negative, we read the count too, otherwise count is 1
       const isNegative = math.isNegativeZero(this.s)
       this.count = 1
       if (isNegative) {
         this.s = -this.s
-        this.count = readVarUint(this) + 2
+        this.count = readVarUint(this.decoder) + 2
       }
     }
     this.count--
@@ -652,14 +715,15 @@ export class UintOptRleDecoder extends Decoder {
  * @param {Uint8Array<ArrayBuffer>} uint8Array
  * @return {UintOptRleDecoder}
  */
+/* @__NO_SIDE_EFFECTS__ */
 export const createUintOptRleDecoder = uint8Array => new UintOptRleDecoder(uint8Array)
 
-export class IncUintOptRleDecoder extends Decoder {
+export class IncUintOptRleDecoder {
   /**
    * @param {Uint8Array<ArrayBuffer>} uint8Array
    */
   constructor (uint8Array) {
-    super(uint8Array)
+    this.decoder = createDecoder(uint8Array)
     /**
      * @type {number}
      */
@@ -669,13 +733,13 @@ export class IncUintOptRleDecoder extends Decoder {
 
   readUint () {
     if (this.count === 0) {
-      this.s = readVarInt(this)
+      this.s = readVarInt(this.decoder)
       // if the sign is negative, we read the count too, otherwise count is 1
       const isNegative = math.isNegativeZero(this.s)
       this.count = 1
       if (isNegative) {
         this.s = -this.s
-        this.count = readVarUint(this) + 2
+        this.count = readVarUint(this.decoder) + 2
       }
     }
     this.count--
@@ -688,14 +752,15 @@ export class IncUintOptRleDecoder extends Decoder {
  * @param {Uint8Array<ArrayBuffer>} uint8Array
  * @return {IncUintOptRleDecoder}
  */
+/* @__NO_SIDE_EFFECTS__ */
 export const createIncUintOptRleDecoder = uint8Array => new IncUintOptRleDecoder(uint8Array)
 
-export class IntDiffOptRleDecoder extends Decoder {
+export class IntDiffOptRleDecoder {
   /**
    * @param {Uint8Array<ArrayBuffer>} uint8Array
    */
   constructor (uint8Array) {
-    super(uint8Array)
+    this.decoder = createDecoder(uint8Array)
     /**
      * @type {number}
      */
@@ -709,13 +774,13 @@ export class IntDiffOptRleDecoder extends Decoder {
    */
   readInt () {
     if (this.count === 0) {
-      const diff = readVarInt(this)
+      const diff = readVarInt(this.decoder)
       // if the first bit is set, we read more data
       const hasCount = diff & 1
       this.diff = math.floor(diff / 2) // shift >> 1
       this.count = 1
       if (hasCount) {
-        this.count = readVarUint(this) + 2
+        this.count = readVarUint(this.decoder) + 2
       }
     }
     this.s += this.diff
@@ -729,6 +794,7 @@ export class IntDiffOptRleDecoder extends Decoder {
  * @param {Uint8Array<ArrayBuffer>} uint8Array
  * @return {IntDiffOptRleDecoder}
  */
+/* @__NO_SIDE_EFFECTS__ */
 export const createIntDiffOptRleDecoder = uint8Array => new IntDiffOptRleDecoder(uint8Array)
 
 export class StringDecoder {
@@ -737,7 +803,8 @@ export class StringDecoder {
    */
   constructor (uint8Array) {
     this.decoder = new UintOptRleDecoder(uint8Array)
-    this.str = readVarString(this.decoder)
+    // the concatenated strings come first, followed by the rle-encoded string lengths
+    this.str = readVarString(this.decoder.decoder)
     /**
      * @type {number}
      */
@@ -760,4 +827,5 @@ export class StringDecoder {
  * @param {Uint8Array<ArrayBuffer>} uint8Array
  * @return {StringDecoder}
  */
+/* @__NO_SIDE_EFFECTS__ */
 export const createStringDecoder = uint8Array => new StringDecoder(uint8Array)
