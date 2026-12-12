@@ -421,6 +421,107 @@ export const testDecoderReadPastEnd = _tc => {
   const uintOptDecoder = decoding.createUintOptRleDecoder(uintOpt.toUint8Array())
   t.assert(uintOptDecoder.readUint() === 7)
   t.fails(() => uintOptDecoder.readUint())
+  const incUintOpt = encoding.createIncUintOptRleEncoder()
+  incUintOpt.writeUint(7)
+  incUintOpt.writeUint(8)
+  const incUintOptDecoder = decoding.createIncUintOptRleDecoder(incUintOpt.toUint8Array())
+  t.assert(incUintOptDecoder.readUint() === 7 && incUintOptDecoder.readUint() === 8)
+  t.fails(() => incUintOptDecoder.readUint())
+  const intDiffOpt = encoding.createIntDiffOptRleEncoder()
+  intDiffOpt.writeInt(7)
+  const intDiffOptDecoder = decoding.createIntDiffOptRleDecoder(intDiffOpt.toUint8Array())
+  t.assert(intDiffOptDecoder.readInt() === 7)
+  t.fails(() => intDiffOptDecoder.readInt())
+  const intDiff = encoding.createIntDiffEncoder(0)
+  intDiff.writeInt(7)
+  const intDiffDecoder = decoding.createIntDiffDecoder(intDiff.toUint8Array(), 0)
+  t.assert(intDiffDecoder.readInt() === 7)
+  t.fails(() => intDiffDecoder.readInt())
+  // the rle encoders write the count of the last run
+  const rle = encoding.createRleEncoder(encoding.writeUint8)
+  rle.writeValue(1)
+  rle.writeValue(1)
+  rle.writeValue(1)
+  const rleDecoder = decoding.createRleDecoder(rle.toUint8Array(), decoding.readUint8)
+  t.assert(rleDecoder.readValue() === 1 && rleDecoder.readValue() === 1 && rleDecoder.readValue() === 1)
+  t.fails(() => rleDecoder.readValue())
+  const rleIntDiff = encoding.createRleIntDiffEncoder(0)
+  rleIntDiff.writeInt(3)
+  rleIntDiff.writeInt(3)
+  const rleIntDiffDecoder = decoding.createRleIntDiffDecoder(rleIntDiff.toUint8Array(), 0)
+  t.assert(rleIntDiffDecoder.readInt() === 3 && rleIntDiffDecoder.readInt() === 3)
+  t.fails(() => rleIntDiffDecoder.readInt())
+  // lib0 v0.2 didn't write the count of the last run: the last value repeats forever
+  const legacyRleDecoder = decoding.createRleDecoder(new Uint8Array([1]), decoding.readUint8)
+  const legacyRleIntDiffDecoder = decoding.createRleIntDiffDecoder(new Uint8Array([3]), 0)
+  for (let i = 0; i < 5; i++) {
+    t.assert(legacyRleDecoder.readValue() === 1 && legacyRleIntDiffDecoder.readInt() === 3)
+  }
+  // string lengths that run past the concatenated strings
+  const strEncoder = encoding.createEncoder()
+  encoding.writeVarString(strEncoder, 'ab')
+  encoding.writeVarInt(strEncoder, 3)
+  t.fails(() => decoding.createStringDecoder(strEncoder.toUint8Array()).readString())
+  // reading more strings than were written
+  const stringEncoder = encoding.createStringEncoder()
+  stringEncoder.writeString('ab')
+  const stringDecoder = decoding.createStringDecoder(stringEncoder.toUint8Array())
+  t.assert(stringDecoder.readString() === 'ab')
+  t.fails(() => stringDecoder.readString())
+}
+
+/**
+ * Varints hold at most 53 bits (`Number.MAX_SAFE_INTEGER`). Longer data must throw instead of decoding to an
+ * imprecise number or NaN, which might be used as a length.
+ *
+ * @param {t.TestCase} _tc
+ */
+export const testVarIntOutOfRange = _tc => {
+  /**
+   * @param {Array<number>} bytes
+   */
+  const dec = bytes => decoding.createDecoder(new Uint8Array(bytes))
+  // the largest accepted values
+  t.assert(decoding.readVarUint(dec([255, 255, 255, 255, 255, 255, 255, 15])) === number.MAX_SAFE_INTEGER)
+  t.assert(decoding.readVarInt(dec([191, 255, 255, 255, 255, 255, 255, 31])) === number.MAX_SAFE_INTEGER)
+  t.assert(decoding.readVarInt(dec([255, 255, 255, 255, 255, 255, 255, 31])) === number.MIN_SAFE_INTEGER)
+  // 2^53
+  t.fails(() => decoding.readVarUint(dec([128, 128, 128, 128, 128, 128, 128, 16])))
+  t.fails(() => decoding.readVarInt(dec([128, 128, 128, 128, 128, 128, 128, 32])))
+  t.fails(() => decoding.readVarUint(decoding.createDecoder(encoding.encode(encoder => encoding.writeVarUint(encoder, 2 ** 53)))))
+  t.fails(() => decoding.readVarInt(decoding.createDecoder(encoding.encode(encoder => encoding.writeVarInt(encoder, -(2 ** 53))))))
+  // the 8th byte sets the continue flag
+  t.fails(() => decoding.readVarUint(dec([128, 128, 128, 128, 128, 128, 128, 128, 0])))
+  t.fails(() => decoding.readVarInt(dec([128, 128, 128, 128, 128, 128, 128, 128, 0])))
+  // many continuation bytes (decoded as NaN before)
+  const zeros = new Array(200).fill(128).concat([1])
+  t.fails(() => decoding.readVarUint(dec(zeros)))
+  t.fails(() => decoding.readVarInt(dec(zeros)))
+  t.fails(() => decoding.readAny(dec([117, ...zeros])))
+}
+
+/**
+ * `__proto__` is neither written nor read: assigning it would replace the prototype of the decoded object.
+ *
+ * @param {t.TestCase} _tc
+ */
+export const testAnyIgnoresProto = _tc => {
+  // JSON.parse creates own `__proto__` properties
+  const val = JSON.parse('{"a":1,"__proto__":{"polluted":true},"b":[{"__proto__":2}]}')
+  const buf = encoding.encode(encoder => encoding.writeAny(encoder, val))
+  t.compare(buf, encoding.encode(encoder => encoding.writeAny(encoder, { a: 1, b: [{}] })))
+  // crafted data with a `__proto__` entry whose value is an object
+  const encoder = encoding.createEncoder()
+  encoder.write(118)
+  encoding.writeVarUint(encoder, 2)
+  encoding.writeVarString(encoder, '__proto__')
+  encoding.writeAny(encoder, { polluted: true })
+  encoding.writeVarString(encoder, 'a')
+  encoding.writeAny(encoder, 1)
+  const decoded = decoding.readAny(decoding.createDecoder(encoder.toUint8Array()))
+  t.assert(Object.getPrototypeOf(decoded) === Object.prototype && decoded.polluted === undefined)
+  t.compare(Object.keys(decoded), ['a'])
+  t.assert(decoded.a === 1)
 }
 
 /**
@@ -858,7 +959,8 @@ export const testIntEncoders = tc => {
   const vals = []
   for (let i = 0; i < arrLen; i++) {
     if (prng.bool(gen)) {
-      vals.push(prng.int53(gen, math.floor(number.MIN_SAFE_INTEGER / 2), math.floor(number.MAX_SAFE_INTEGER / 2)))
+      // diffs stay below 2^52, the limit of IntDiffOptRleEncoder
+      vals.push(prng.int53(gen, math.floor(number.MIN_SAFE_INTEGER / 4), math.floor(number.MAX_SAFE_INTEGER / 4)))
     } else {
       vals.push(prng.int32(gen, -10, 10))
     }

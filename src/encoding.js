@@ -31,6 +31,7 @@ import * as number from './number.js'
 import * as binary from './binary.js'
 import * as string from './string.js'
 import * as array from './array.js'
+import * as object from './object.js'
 
 /**
  * A pure sink. Written data can't be recovered or updated.
@@ -280,7 +281,7 @@ export const setUint32 = (encoder, pos, num) => {
 }
 
 /**
- * Write a variable length unsigned integer. Max encodable integer is 2^53.
+ * Write a variable length unsigned integer. `decoding.readVarUint` only accepts integers up to `Number.MAX_SAFE_INTEGER`.
  *
  * @function
  * @param {AbstractEncoder} encoder
@@ -635,7 +636,7 @@ export const writeAny = (encoder, val) => {
         } else {
           // TYPE 118: Object
           encoder.write(118)
-          keys = Object.keys(val)
+          keys = anyKeys(val)
           len = keys.length
           writeVarUint(encoder, keys.length)
         }
@@ -676,6 +677,18 @@ export const writeAny = (encoder, val) => {
       writeVarString(encoder, key)
     }
   }
+}
+
+/**
+ * The keys of an object that `writeAny` writes. An own `__proto__` property is skipped, because decoders that assign
+ * it would replace the prototype of the decoded object.
+ *
+ * @param {Object<string,any>} obj
+ * @return {Array<string>}
+ */
+const anyKeys = obj => {
+  const keys = Object.keys(obj)
+  return object.hasProperty(obj, '__proto__') ? keys.filter(key => key !== '__proto__') : keys
 }
 
 /**
@@ -758,7 +771,16 @@ export class RleEncoder {
     }
   }
 
+  /**
+   * Flush the encoded state and transform this to a Uint8Array.
+   *
+   * Note that this should only be called once.
+   */
   toUint8Array () {
+    if (this.count > 0) {
+      // the count of the last run lets the decoder throw when more values are read than were written
+      writeVarUint(this.encoder, this.count - 1)
+    }
     return this.encoder.toUint8Array()
   }
 }
@@ -850,7 +872,16 @@ export class RleIntDiffEncoder {
     }
   }
 
+  /**
+   * Flush the encoded state and transform this to a Uint8Array.
+   *
+   * Note that this should only be called once.
+   */
   toUint8Array () {
+    if (this.count > 0) {
+      // the count of the last run lets the decoder throw when more values are read than were written
+      writeVarUint(this.encoder, this.count - 1)
+    }
     return this.encoder.toUint8Array()
   }
 }
@@ -998,7 +1029,8 @@ const flushIntDiffOptRleEncoder = encoder => {
  * A combination of the IntDiffEncoder and the UintOptRleEncoder.
  *
  * The count approach is similar to the UintDiffOptRleEncoder, but instead of using the negative bitflag, it encodes
- * in the LSB whether a count is to be read. Therefore this Encoder only supports 31 bit integers!
+ * in the LSB whether a count is to be read. Therefore this Encoder only supports diffs smaller than 2^52 (the doubled
+ * diff must not exceed `Number.MAX_SAFE_INTEGER`, otherwise decoding throws).
  *
  * Encodes [1, 2, 3, 2] as [3, 1, 6, -1] (more specifically [(1 << 1) | 1, (3 << 0) | 0, -1])
  *

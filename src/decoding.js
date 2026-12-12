@@ -32,7 +32,6 @@
 
 import * as binary from './binary.js'
 import * as math from './math.js'
-import * as number from './number.js'
 import * as string from './string.js'
 import * as error from './error.js'
 import * as encoding from './encoding.js'
@@ -229,10 +228,13 @@ export const readUint32BigEndian = decoder =>
   decoder.read()) >>> 0
 
 /**
- * Read unsigned integer (32bit) with variable length.
+ * Read unsigned integer (up to 53 bits) with variable length.
  * 1/8th of the storage is used as encoding overhead.
  *  * numbers < 2^7 is stored in one bytlength
  *  * numbers < 2^14 is stored in two bylength
+ *
+ * Throws if the integer is larger than `Number.MAX_SAFE_INTEGER` (2^53 - 1): the 8th byte may only hold the
+ * remaining 4 bits and must not set the continue flag.
  *
  * @function
  * @param {AbstractDecoder} decoder
@@ -241,29 +243,32 @@ export const readUint32BigEndian = decoder =>
 export const readVarUint = decoder => {
   let num = 0
   let mult = 1
-  // terminates: `decoder.read()` throws at the end of the data
-  while (true) {
+  // bytes 1-7 hold 7 bits each
+  while (mult < 2 ** 49) {
     const r = decoder.read()
     // num = num | ((r & binary.BITS7) << len)
     num = num + (r & binary.BITS7) * mult // shift $r << (7*#iterations) and add it to num
-    mult *= 128 // next iteration, shift 7 "more" to the left
     if (r < binary.BIT8) {
       return num
     }
-    /* c8 ignore start */
-    if (num > number.MAX_SAFE_INTEGER) {
-      throw errorIntegerOutOfRange
-    }
-    /* c8 ignore stop */
+    mult *= 128 // next iteration, shift 7 "more" to the left
   }
+  const last = decoder.read()
+  if (last > binary.BITS4) {
+    throw errorIntegerOutOfRange
+  }
+  return num + last * mult
 }
 
 /**
- * Read signed integer (32bit) with variable length.
+ * Read signed integer (up to 53 bits) with variable length.
  * 1/8th of the storage is used as encoding overhead.
  *  * numbers < 2^7 is stored in one bytlength
  *  * numbers < 2^14 is stored in two bylength
  * @todo This should probably create the inverse ~num if number is negative - but this would be a breaking change.
+ *
+ * Throws if the absolute value is larger than `Number.MAX_SAFE_INTEGER` (2^53 - 1): the 8th byte may only hold the
+ * remaining 5 bits and must not set the continue flag.
  *
  * @function
  * @param {AbstractDecoder} decoder
@@ -278,21 +283,21 @@ export const readVarInt = decoder => {
     // don't continue reading
     return sign * num
   }
-  // terminates: `decoder.read()` throws at the end of the data
-  while (true) {
+  // byte 1 holds 6 bits, bytes 2-7 hold 7 bits each
+  while (mult < 2 ** 48) {
     r = decoder.read()
     // num = num | ((r & binary.BITS7) << len)
     num = num + (r & binary.BITS7) * mult
-    mult *= 128
     if (r < binary.BIT8) {
       return sign * num
     }
-    /* c8 ignore start */
-    if (num > number.MAX_SAFE_INTEGER) {
-      throw errorIntegerOutOfRange
-    }
-    /* c8 ignore stop */
+    mult *= 128
   }
+  r = decoder.read()
+  if (r > binary.BITS5) {
+    throw errorIntegerOutOfRange
+  }
+  return sign * (num + r * mult)
 }
 
 /**
@@ -530,10 +535,11 @@ export const readAny = decoder => {
     /** @type {number} */
     const parentDepth = head === null ? 0 : head.depth
     if (head !== null) {
-      if (nextKey !== null) {
-        head.v[nextKey] = v
-      } else {
+      if (nextKey === null) {
         head.v.push(v)
+      } else if (nextKey !== '__proto__') {
+        // assigning `__proto__` would replace the prototype of the decoded object, so the entry is ignored
+        head.v[nextKey] = v
       }
       if (--head.len === 0) {
         // head is complete
@@ -588,7 +594,8 @@ export class RleDecoder {
     if (this.count === 0) {
       this.s = this.reader(this.decoder)
       if (this.decoder.isEmpty) {
-        this.count = -1 // read the current value forever
+        // data written before the encoder wrote the count of the last run: repeat the last value forever
+        this.count = -1
       } else {
         this.count = readVarUint(this.decoder) + 1 // see encoder implementation for the reason why this is incremented
       }
@@ -662,7 +669,8 @@ export class RleIntDiffDecoder {
     if (this.count === 0) {
       this.s += readVarInt(this.decoder)
       if (this.decoder.isEmpty) {
-        this.count = -1 // read the current value forever
+        // data written before the encoder wrote the count of the last run: repeat the last value forever
+        this.count = -1
       } else {
         this.count = readVarUint(this.decoder) + 1 // see encoder implementation for the reason why this is incremented
       }
@@ -816,6 +824,9 @@ export class StringDecoder {
    */
   readString () {
     const end = this.spos + this.decoder.readUint()
+    if (end > this.str.length) {
+      throw errorUnexpectedEndOfArray
+    }
     const res = this.str.slice(this.spos, end)
     this.spos = end
     return res
